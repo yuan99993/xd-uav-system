@@ -70,25 +70,16 @@
         <pose>0 0 0 0 0 0</pose>
         <collision name="terrain_collision">
           <geometry>
-            <heightmap>
-              <uri>file:///home/dell/terrain-navigation/resources/gazebo_terrain/davosdorf_heightmap.png</uri>
-              <size>8800.000000 8800.000000 1307.157837</size>
-              <pos>0.000000 0.000000 -25.630546</pos>
-            </heightmap>
+            <mesh>
+              <uri>file:///home/dell/xd-uav-system/src/terrain_navigation/resources/gazebo_terrain/davosdorf_terrain.dae</uri>
+            </mesh>
           </geometry>
         </collision>
         <visual name="terrain_visual">
           <geometry>
-            <heightmap>
-              <texture>
-                <size>8800.0</size>
-                <diffuse>file:///home/dell/terrain-navigation/resources/gazebo_terrain/davosdorf_orthophoto.png</diffuse>
-                <normal>file://media/materials/textures/flat_normal.png</normal>
-              </texture>
-              <uri>file:///home/dell/terrain-navigation/resources/gazebo_terrain/davosdorf_heightmap.png</uri>
-              <size>8800.000000 8800.000000 1307.157837</size>
-              <pos>0.000000 0.000000 -25.630546</pos>
-            </heightmap>
+            <mesh>
+              <uri>file:///home/dell/xd-uav-system/src/terrain_navigation/resources/gazebo_terrain/davosdorf_terrain.dae</uri>
+            </mesh>
           </geometry>
         </visual>
       </link>

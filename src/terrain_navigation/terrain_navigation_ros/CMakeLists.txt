@@ -65,3 +65,10 @@ target_link_libraries(terrain_planner_node ${PROJECT_NAME} ${catkin_LIBRARIES} $
 install(DIRECTORY config launch
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
+
+if(CATKIN_ENABLE_TESTING)
+  find_package(rostest REQUIRED)
+  catkin_install_python(PROGRAMS test/test_controller_constraints.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  add_rostest(test/controller_constraints.test DEPENDENCIES terrain_planner_node)
+endif()

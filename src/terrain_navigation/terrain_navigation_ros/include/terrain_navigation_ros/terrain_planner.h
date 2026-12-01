@@ -104,6 +104,7 @@ class TerrainPlanner {
                              Eigen::Vector3d *climb_end_position, Eigen::Vector3d *climb_end_velocity,
                              std::string *failure_reason);
   bool refreshControllerLoiterSettings();
+  void updateTurnSafetyLayer();
   bool getGoalLoiterAltitude(const Eigen::Vector2d &goal_center, double radius, double *altitude,
                              std::string *failure_reason) const;
   // States from vehicle
@@ -208,7 +209,6 @@ class TerrainPlanner {
   Eigen::Vector3d goal_pos_{Eigen::Vector3d(0.0, 0.0, 20.0)};
   Eigen::Vector3d start_pos_{Eigen::Vector3d(0.0, 0.0, 20.0)};
   Eigen::Vector3d home_position_{Eigen::Vector3d(0.0, 0.0, 20.0)};
-  double home_position_radius_{0.0};
   Eigen::Vector3d tracking_error_{Eigen::Vector3d::Zero()};
   ros::CallbackQueue plannerloop_queue_;
   ros::CallbackQueue statusloop_queue_;
@@ -273,8 +273,12 @@ class TerrainPlanner {
   double map_altitude_margin_{120.0};
   double minimum_terrain_clearance_{50.0};
   double startup_climb_minimum_clearance_{10.0};
-  double minimum_turn_radius_{66.67};
-  double goal_loiter_radius_{66.67};
+  // Loaded exclusively from the controller; no requests are accepted before it is available.
+  double turn_radius_{std::numeric_limits<double>::quiet_NaN()};
+  double terrain_safety_radius_{std::numeric_limits<double>::quiet_NaN()};
+  bool allow_outside_dem_{true};
+  double outside_dem_elevation_{std::numeric_limits<double>::quiet_NaN()};
+  double planning_bounds_margin_{300.0};
   int goal_loiter_direction_{1};
   double global_altitude_ceiling_{std::numeric_limits<double>::quiet_NaN()};
   double local_origin_altitude_{0.0};
@@ -282,12 +286,12 @@ class TerrainPlanner {
   double local_origin_longitude_{0.0};
   double planner_time_budget_{30.0};
   double estimator_pose_timeout_{1.0};
-  double start_loiter_radius_{66.67};
   bool local_origin_received_{false};
   bool map_initialized_{false};
   bool estimator_state_valid_{false};
   bool vehicle_position_received_{false};
   bool goal_received_{false};
+  bool plan_after_radius_update_{false};
   bool terrain_bounds_reported_{false};
   bool controller_loiter_settings_loaded_{false};
   bool controller_loiter_settings_warned_{false};

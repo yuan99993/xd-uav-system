@@ -151,6 +151,8 @@ class TerrainOmplRrt {
    * @param map
    */
   void setBoundsFromMap(const grid_map::GridMap& map);
+  // Rebuild bounds for each request so a previous distant mission does not inflate future searches.
+  void setBoundsForMission(const std::vector<Eigen::Vector3d>& positions, double horizontal_margin);
 
   /**
    * @brief Set the Map
@@ -186,7 +188,7 @@ class TerrainOmplRrt {
   std::shared_ptr<ompl::base::PlannerData> getPlannerData() { return planner_data_; };
   std::shared_ptr<ompl::OmplSetup> getProblemSetup() { return problem_setup_; };
   ompl::base::StateSamplerPtr allocTerrainStateSampler(const ompl::base::StateSpace* space) {
-    return std::make_shared<ompl::TerrainStateSampler>(space, map_->getGridMap());
+    return std::make_shared<ompl::TerrainStateSampler>(space, map_->getGridMap(), map_->getQueryPolicy());
   }
   bool getSolutionPathLength(double& path_length);
   bool getSolutionPath(std::vector<Eigen::Vector3d>& path);

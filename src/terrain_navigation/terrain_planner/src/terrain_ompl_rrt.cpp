@@ -33,6 +33,7 @@
  ****************************************************************************/
 
 #include "terrain_planner/terrain_ompl_rrt.h"
+#include <stdexcept>
 
 // Constructor
 TerrainOmplRrt::TerrainOmplRrt() {
@@ -53,7 +54,7 @@ void TerrainOmplRrt::configureProblem() {
   problem_setup_->setDefaultPlanner();
   problem_setup_->setDefaultObjective();
   // assert(map);
-  problem_setup_->setTerrainCollisionChecking(map_->getGridMap(), check_max_altitude_);
+  problem_setup_->setTerrainCollisionChecking(map_->getGridMap(), check_max_altitude_, map_->getQueryPolicy());
   // problem_setup_->getStateSpace()->setStateSamplerAllocator(
   //     std::bind(&TerrainOmplRrt::allocTerrainStateSampler, this, std::placeholders::_1));
   // problem_setup_->getStateSpace()->allocStateSampler();
@@ -70,7 +71,10 @@ void TerrainOmplRrt::configureProblem() {
   problem_setup_->getGeometricComponentStateSpace()->as<fw_planning::spaces::DubinsAirplaneStateSpace>()->setBounds(
       bounds);
 
-  problem_setup_->setStateValidityCheckingResolution(0.001);
+  // Keep terrain checks at a fixed metric spacing as the mission bounds grow.
+  const double sample_spacing = std::min(5.0, 0.5 * map_->getGridMap().getResolution());
+  problem_setup_->setStateValidityCheckingResolution(
+      std::min(0.001, sample_spacing / problem_setup_->getStateSpace()->getMaximumExtent()));
 
   planner_data_ = std::make_shared<ompl::base::PlannerData>(problem_setup_->getSpaceInformation());
 }
@@ -289,13 +293,23 @@ void TerrainOmplRrt::setBoundsFromMap(const grid_map::GridMap& map) {
   for (grid_map::GridMapIterator iterator(map); !iterator.isPastEnd(); ++iterator) {
     const grid_map::Index map_index = *iterator;
     const double minimum_elevation_limit = map.at("distance_surface", map_index);
-    if (minimum_elevation_limit < min_elevation) {
+    if (std::isfinite(minimum_elevation_limit) && minimum_elevation_limit < min_elevation) {
       min_elevation = minimum_elevation_limit;
     }
     const double maximum_altitude_limit = map.at("global_altitude_ceiling", map_index);
     if (std::isfinite(maximum_altitude_limit) && maximum_altitude_limit > global_altitude_ceiling) {
       global_altitude_ceiling = maximum_altitude_limit;
     }
+  }
+
+  const auto policy = map_ ? map_->getQueryPolicy() : TerrainQueryPolicy();
+  if (policy.allow_outside_dem) {
+    min_elevation = std::min(min_elevation, policy.outside_dem_elevation + policy.minimum_terrain_clearance);
+    global_altitude_ceiling = policy.altitude_ceiling;
+  }
+  if (!std::isfinite(min_elevation) || !std::isfinite(global_altitude_ceiling) ||
+      min_elevation >= global_altitude_ceiling) {
+    throw std::runtime_error("Terrain planner has no finite altitude search interval");
   }
 
   const double map_width_x = map.getLength().x();
@@ -309,6 +323,23 @@ void TerrainOmplRrt::setBoundsFromMap(const grid_map::GridMap& map) {
   std::cout << "[TerrainOmplRrt] Upper bounds: " << upper_bounds.transpose() << std::endl;
   std::cout << "[TerrainOmplRrt] Lower bounds: " << lower_bounds.transpose() << std::endl;
   setBounds(lower_bounds, upper_bounds);
+}
+
+void TerrainOmplRrt::setBoundsForMission(const std::vector<Eigen::Vector3d>& positions, double horizontal_margin) {
+  if (!std::isfinite(horizontal_margin) || horizontal_margin <= 0.0) {
+    throw std::invalid_argument("Planning bounds margin must be finite and positive");
+  }
+  setBoundsFromMap(map_->getGridMap());
+  if (!map_->getQueryPolicy().allow_outside_dem) return;
+  for (const auto& position : positions) {
+    if (!position.allFinite()) throw std::invalid_argument("Non-finite mission position");
+    lower_bound_.head<2>() = lower_bound_.head<2>().cwiseMin(position.head<2>());
+    upper_bound_.head<2>() = upper_bound_.head<2>().cwiseMax(position.head<2>());
+  }
+  lower_bound_.head<2>().array() -= horizontal_margin;
+  upper_bound_.head<2>().array() += horizontal_margin;
+  std::cout << "[TerrainOmplRrt] Mission search bounds: " << lower_bound_.transpose() << " -> "
+            << upper_bound_.transpose() << std::endl;
 }
 
 bool TerrainOmplRrt::Solve(double time_budget, Path& path) {

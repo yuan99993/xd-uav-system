@@ -48,6 +48,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include "terrain_navigation/terrain_query.h"
 
 class TerrainMap : public GridMapGeo {
  public:
@@ -58,8 +59,14 @@ class TerrainMap : public GridMapGeo {
   void AddLayerNormals(const std::string reference_layer);
   bool isInCollision(const std::string& layer, const Eigen::Vector3d& position, bool is_above = true);
   double getCollisionDepth(const std::string& layer, const Eigen::Vector3d& position, bool is_above = true);
+  void setQueryPolicy(const TerrainQueryPolicy& policy) { query_policy_ = policy; }
+  const TerrainQueryPolicy& getQueryPolicy() const { return query_policy_; }
+  bool getLayerAltitude(const std::string& layer, const Eigen::Vector2d& position, double* altitude) const {
+    return queryTerrainAltitude(grid_map_, query_policy_, layer, position, altitude);
+  }
 
  protected:
  private:
+  TerrainQueryPolicy query_policy_;
 };
 #endif

@@ -122,23 +122,28 @@ TerrainPlanner::TerrainPlanner(const ros::NodeHandle &nh, const ros::NodeHandle 
   nh_private.param<std::string>("resource_path", resource_path_, "resources");
   nh_private.param<std::string>("meshresource_path", mesh_resource_path_, "../resources/believer.dae");
   nh_private.param<std::string>("avalanche_map_path", avalanche_map_path, "../data/believer.dae");
-  nh_private.param<double>("minimum_turn_radius", minimum_turn_radius_, 66.67);
   nh_private.param<double>("minimum_terrain_clearance", minimum_terrain_clearance_, 50.0);
   nh_private.param<double>("map_altitude_margin", map_altitude_margin_, 120.0);
+  nh_private.param<bool>("allow_outside_dem", allow_outside_dem_, true);
+  nh_private.getParam("outside_dem_elevation", outside_dem_elevation_);
+  nh_private.param<double>("planning_bounds_margin", planning_bounds_margin_, 300.0);
+  if (!std::isfinite(planning_bounds_margin_) || planning_bounds_margin_ <= 0.0) {
+    ROS_WARN("[TerrainPlanner] Invalid planning_bounds_margin; using 300 m");
+    planning_bounds_margin_ = 300.0;
+  }
   nh_private.param<double>("startup_climb_minimum_clearance", startup_climb_minimum_clearance_, 10.0);
   nh_private.param<double>("cruise_speed", cruise_speed_, 20.0);
   nh_private.param<double>("maximum_climb_rate", max_climb_rate_control_, 5.0);
   nh_private.param<double>("maximum_climb_angle", maximum_climb_angle_, 0.15);
   if (!std::isfinite(minimum_terrain_clearance_) || !std::isfinite(map_altitude_margin_) ||
-      !std::isfinite(startup_climb_minimum_clearance_) || !std::isfinite(minimum_turn_radius_) ||
+      !std::isfinite(startup_climb_minimum_clearance_) ||
       minimum_terrain_clearance_ < 0.0 || map_altitude_margin_ < 0.0 ||
-      startup_climb_minimum_clearance_ < 0.0 || minimum_turn_radius_ <= 0.0) {
+      startup_climb_minimum_clearance_ < 0.0) {
     ROS_WARN("[TerrainPlanner] Invalid terrain altitude settings; using 50 m clearance, 120 m map margin, and 10 m startup clearance");
     minimum_terrain_clearance_ = 50.0;
     map_altitude_margin_ = 120.0;
     startup_climb_minimum_clearance_ = 10.0;
   }
-  goal_loiter_radius_ = minimum_turn_radius_;
   if (!std::isfinite(cruise_speed_) || cruise_speed_ <= 0.0) cruise_speed_ = 20.0;
   if (!std::isfinite(max_climb_rate_control_) || max_climb_rate_control_ <= 0.0) max_climb_rate_control_ = 5.0;
   if (!std::isfinite(maximum_climb_angle_) || maximum_climb_angle_ <= 0.0 || maximum_climb_angle_ >= M_PI_2) {
@@ -167,8 +172,10 @@ TerrainPlanner::TerrainPlanner(const ros::NodeHandle &nh, const ros::NodeHandle 
 
   terrain_map_ = std::make_shared<TerrainMap>(terrain_frame_, false);
 
-  // Initialize Dubins state space
-  dubins_state_space_ = std::make_shared<fw_planning::spaces::DubinsAirplaneStateSpace>(minimum_turn_radius_);
+  // The initial library radius is never used for planning: terrain loading waits
+  // for controller settings, and every new problem applies that controller radius.
+  dubins_state_space_ = std::make_shared<fw_planning::spaces::DubinsAirplaneStateSpace>();
+  dubins_state_space_->setMaxClimbingAngle(maximum_climb_angle_);
   global_planner_ = std::make_shared<TerrainOmplRrt>(ompl::base::StateSpacePtr(dubins_state_space_));
   global_planner_->setMap(terrain_map_);
   global_planner_->setMaxAltitudeCollisionChecks(check_max_altitude);
@@ -179,7 +186,13 @@ TerrainPlanner::TerrainPlanner(const ros::NodeHandle &nh, const ros::NodeHandle 
   planner_profiler_ = std::make_shared<Profiler>("planner");
 }
 TerrainPlanner::~TerrainPlanner() {
-  // Destructor
+  // Join callbacks before the maps, paths, and history vectors they use are destroyed.
+  plannerloop_timer_.stop();
+  statusloop_timer_.stop();
+  cmdloop_timer_.stop();
+  if (plannerloop_spinner_) plannerloop_spinner_->stop();
+  if (statusloop_spinner_) statusloop_spinner_->stop();
+  if (cmdloop_spinner_) cmdloop_spinner_->stop();
 }
 
 void TerrainPlanner::Init() {
@@ -315,7 +328,8 @@ void TerrainPlanner::statusloopCallback(const ros::TimerEvent &event) {
 
 void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
   const std::lock_guard<std::mutex> lock(goal_mutex_);
-  refreshControllerLoiterSettings();
+  const bool controller_settings_valid = refreshControllerLoiterSettings();
+  if (!map_initialized_ && !controller_settings_valid) return;
   if (map_initialized_) publishTerrainFrameTransform();
   if (local_origin_received_ && !map_initialized_) {
     std::cout << "[TerrainPlanner] Local origin received, loading map" << std::endl;
@@ -326,21 +340,40 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
     }
 
     terrain_map_->AddLayerDistanceTransform(minimum_terrain_clearance_, "distance_surface");
-    terrain_map_->AddLayerHorizontalDistanceTransform(minimum_turn_radius_, "minimum_safe_altitude", "distance_surface");
+    terrain_safety_radius_ = std::numeric_limits<double>::quiet_NaN();
+    updateTurnSafetyLayer();
 
     auto &map_data = terrain_map_->getGridMap();
     double highest_dem_elevation = -std::numeric_limits<double>::infinity();
+    double lowest_dem_elevation = std::numeric_limits<double>::infinity();
     for (grid_map::GridMapIterator iterator(map_data); !iterator.isPastEnd(); ++iterator) {
       const double elevation = map_data.at("elevation", *iterator);
-      if (std::isfinite(elevation)) highest_dem_elevation = std::max(highest_dem_elevation, elevation);
+      if (std::isfinite(elevation)) {
+        highest_dem_elevation = std::max(highest_dem_elevation, elevation);
+        lowest_dem_elevation = std::min(lowest_dem_elevation, elevation);
+      }
     }
     if (!std::isfinite(highest_dem_elevation)) {
       ROS_ERROR("[TerrainPlanner] Loaded DEM contains no finite elevation values");
       return;
     }
-    global_altitude_ceiling_ = highest_dem_elevation + map_altitude_margin_;
+    if (!std::isfinite(outside_dem_elevation_)) outside_dem_elevation_ = lowest_dem_elevation;
+    const double highest_reference_elevation = allow_outside_dem_
+        ? std::max(highest_dem_elevation, outside_dem_elevation_) : highest_dem_elevation;
+    global_altitude_ceiling_ = highest_reference_elevation + map_altitude_margin_;
+    if (!std::isfinite(global_altitude_ceiling_) || (allow_outside_dem_ &&
+        outside_dem_elevation_ + minimum_terrain_clearance_ + 1.0 >= global_altitude_ceiling_)) {
+      ROS_ERROR("[TerrainPlanner] No usable outside-DEM altitude interval; increase map_altitude_margin");
+      return;
+    }
     map_data.add("global_altitude_ceiling");
     map_data["global_altitude_ceiling"].setConstant(global_altitude_ceiling_);
+    TerrainQueryPolicy query_policy;
+    query_policy.allow_outside_dem = allow_outside_dem_;
+    query_policy.outside_dem_elevation = outside_dem_elevation_;
+    query_policy.minimum_terrain_clearance = minimum_terrain_clearance_;
+    query_policy.altitude_ceiling = global_altitude_ceiling_;
+    terrain_map_->setQueryPolicy(query_policy);
     map_initialized_ = true;
 
     EPSG map_coordinate;
@@ -350,9 +383,13 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
     if (map_initialized_) {
       std::cout << "[TerrainPlanner]   - Successfully loaded map: " << map_path_ << std::endl;
       ROS_INFO("[TerrainPlanner] Altitude layers: terrain clearance %.1f m, startup clearance %.1f m, "
-               "map ceiling %.2f m (highest DEM %.2f + margin %.1f m)",
+               "map ceiling %.2f m (highest reference %.2f + margin %.1f m)",
                minimum_terrain_clearance_, startup_climb_minimum_clearance_, global_altitude_ceiling_,
-               highest_dem_elevation, map_altitude_margin_);
+               highest_reference_elevation, map_altitude_margin_);
+      ROS_INFO("[TerrainPlanner] Outside-DEM flight %s; assumed ground %.2f m in DEM height datum, "
+               "minimum clearance %.1f m; mission bounds margin at least %.1f m",
+               allow_outside_dem_ ? "enabled" : "disabled", outside_dem_elevation_, minimum_terrain_clearance_,
+               std::max(planning_bounds_margin_, 2.0 * turn_radius_));
       publishTerrainFrameTransform();
       MapPublishOnce(grid_map_pub_, terrain_map_->getGridMap());
       global_planner_->setBoundsFromMap(terrain_map_->getGridMap());
@@ -429,6 +466,8 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
 
         /// Only update the problem when the goal is updated
         if (problem_updated_) {
+          if (!controller_settings_valid) break;
+          updateTurnSafetyLayer();
           /// Generate candidate rally points
           const int num_rally_points = 3;
           rally_points.clear();
@@ -441,16 +480,18 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
               Eigen::Vector3d candidate_loiter_position = start_position + random_sample;
               Eigen::Vector3d new_loiter_position;
               sample_is_valid =
-                  validatePosition(terrain_map_->getGridMap(), candidate_loiter_position, new_loiter_position);
+                  validatePosition(terrain_map_->getGridMap(), candidate_loiter_position, new_loiter_position,
+                                   terrain_map_->getQueryPolicy());
               if (sample_is_valid) {
                 rally_points.push_back(new_loiter_position);
               }
             }
           }
 
+          dubins_state_space_->setMinTurningRadius(turn_radius_);
           global_planner_->setupProblem(start_position, start_velocity, rally_points);
           /// Publish Rally points
-          publishRallyPoints(rallypoint_pub_, rally_points, 66.67, Eigen::Vector3d(1.0, 1.0, 0.0));
+          publishRallyPoints(rallypoint_pub_, rally_points, turn_radius_, Eigen::Vector3d(1.0, 1.0, 0.0));
           previous_start_position_ = start_position;
         }
 
@@ -518,7 +559,9 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
 
         /// Only update the problem when the goal is updated
         if (problem_updated_) {
-          global_planner_->setupProblem(start_position, start_velocity, home_position_, home_position_radius_);
+          if (!controller_settings_valid) break;
+          dubins_state_space_->setMinTurningRadius(turn_radius_);
+          global_planner_->setupProblem(start_position, start_velocity, home_position_, turn_radius_);
           previous_return_start_position_ = start_position;
         }
 
@@ -567,7 +610,6 @@ void TerrainPlanner::plannerloopCallback(const ros::TimerEvent &event) {
   // double planner_time = planner_profiler_->toc();
   publishTrajectory(reference_primitive_.position());
   publishPath(reference_path_pub_, reference_primitive_);
-  // publishGoal(goal_pub_, goal_pos_, 66.67, Eigen::Vector3d(0.0, 1.0, 0.0));
 }
 
 PLANNER_STATE TerrainPlanner::finiteStateMachine(const PLANNER_STATE current_state, const PLANNER_STATE query_state) {
@@ -889,11 +931,11 @@ bool TerrainPlanner::publishTerrainFrameTransform() {
         ROS_INFO("[TerrainPlanner] WORLD DEM boundary corner %zu: [%.2f, %.2f, %.2f] m",
                  i, world_corners[i].x(), world_corners[i].y(), world_corners[i].z());
       }
-      ROS_INFO("[TerrainPlanner] WORLD GOAL INPUT RANGE (axis-aligned envelope only): "
+      ROS_INFO("[TerrainPlanner] WORLD DEM COVERAGE (axis-aligned envelope only): "
                "x=[%.2f, %.2f], y=[%.2f, %.2f] m; actual DEM boundary is the four corners above",
                min_world_x, max_world_x, min_world_y, max_world_y);
-      ROS_INFO("[TerrainPlanner] Controller goal-loiter radius is %.1f m; keep goals at least this far inside the DEM boundary",
-               goal_loiter_radius_);
+      ROS_INFO("[TerrainPlanner] Controller goal-loiter radius is %.1f m; outside-DEM flight is %s",
+               turn_radius_, allow_outside_dem_ ? "enabled (assumed terrain height)" : "disabled");
       terrain_bounds_reported_ = true;
     } else {
       ROS_WARN("[TerrainPlanner] Cannot report DEM world bounds until the world/local-origin TF is available");
@@ -903,7 +945,7 @@ bool TerrainPlanner::publishTerrainFrameTransform() {
 }
 
 void TerrainPlanner::estimatorOdometryCallback(const nav_msgs::Odometry::ConstPtr &msg) {
-  const std::lock_guard<std::mutex> lock(goal_mutex_);
+  std::unique_lock<std::mutex> lock(goal_mutex_);
   if (!map_initialized_ || !local_origin_received_ || !enu_) {
     vehicle_position_received_ = false;
     return;
@@ -976,6 +1018,11 @@ void TerrainPlanner::estimatorOdometryCallback(const nav_msgs::Odometry::ConstPt
   }
   vehicle_position_received_ = true;
   last_estimator_position_time_ = ros::Time::now();
+  if (plan_after_radius_update_ && estimator_state_valid_) {
+    plan_after_radius_update_ = false;
+    lock.unlock();
+    planCallback(std_msgs::Empty::ConstPtr());
+  }
 }
 
 void TerrainPlanner::estimatorStateValidCallback(const std_msgs::Bool::ConstPtr &msg) {
@@ -1224,17 +1271,12 @@ bool TerrainPlanner::refreshControllerLoiterSettings() {
   ros::NodeHandle controller_nh(nh_, "controller");
   double controller_loiter_radius = 0.0;
   bool radius_loaded = controller_nh.getParam("fixedwing/modes/loiter/radius", controller_loiter_radius);
-  if (!radius_loaded) {
-    radius_loaded = controller_nh.getParam("fixedwing/loiter/radius", controller_loiter_radius);
-  }
   if (!radius_loaded || !std::isfinite(controller_loiter_radius) || controller_loiter_radius < 5.0) {
-    goal_loiter_radius_ = minimum_turn_radius_;
-    goal_loiter_direction_ = 1;
     controller_loiter_settings_loaded_ = false;
     if (!controller_loiter_settings_warned_) {
-      ROS_WARN("[TerrainPlanner] Controller loiter radius is unavailable or invalid under %s/controller; "
-               "using minimum_turn_radius %.1f m until controller parameters are available",
-               nh_.getNamespace().c_str(), minimum_turn_radius_);
+      ROS_WARN("[TerrainPlanner] Waiting for a valid %s/controller/fixedwing/modes/loiter/radius "
+               "(at least 5 m); terrain loading and new planning requests require controller settings",
+               nh_.getNamespace().c_str());
       controller_loiter_settings_warned_ = true;
     }
     return false;
@@ -1246,17 +1288,26 @@ bool TerrainPlanner::refreshControllerLoiterSettings() {
   }
   controller_loiter_direction = controller_loiter_direction >= 0 ? 1 : -1;
   const bool changed = !controller_loiter_settings_loaded_ ||
-                       std::abs(goal_loiter_radius_ - controller_loiter_radius) > 1e-3 ||
+                       std::abs(turn_radius_ - controller_loiter_radius) > 1e-3 ||
                        goal_loiter_direction_ != controller_loiter_direction;
-  goal_loiter_radius_ = controller_loiter_radius;
+  turn_radius_ = controller_loiter_radius;
   goal_loiter_direction_ = controller_loiter_direction;
   controller_loiter_settings_loaded_ = true;
   controller_loiter_settings_warned_ = false;
   if (changed) {
-    ROS_INFO("[TerrainPlanner] Using controller loiter settings: radius=%.1f m direction=%s",
-             goal_loiter_radius_, goal_loiter_direction_ > 0 ? "CCW" : "CW");
+    ROS_INFO("[TerrainPlanner] Controller radius=%.1f m for route turns, startup climb, and goal orbit; "
+             "new settings apply to the next planning request (goal direction=%s)",
+             turn_radius_, goal_loiter_direction_ > 0 ? "CCW" : "CW");
   }
   return true;
+}
+
+void TerrainPlanner::updateTurnSafetyLayer() {
+  if (std::isfinite(terrain_safety_radius_) && std::abs(terrain_safety_radius_ - turn_radius_) <= 1e-3) return;
+  ROS_INFO("[TerrainPlanner] Rebuilding minimum-safe-altitude layer for controller radius %.1f m", turn_radius_);
+  terrain_map_->AddLayerHorizontalDistanceTransform(turn_radius_, "minimum_safe_altitude", "distance_surface");
+  terrain_safety_radius_ = turn_radius_;
+  if (map_initialized_) MapPublishOnce(grid_map_pub_, terrain_map_->getGridMap());
 }
 
 bool TerrainPlanner::getGoalLoiterAltitude(const Eigen::Vector2d &goal_center, double radius, double *altitude,
@@ -1267,19 +1318,15 @@ bool TerrainPlanner::getGoalLoiterAltitude(const Eigen::Vector2d &goal_center, d
   }
 
   const grid_map::GridMap &map = terrain_map_->getGridMap();
-  const double sample_spacing = std::max(1.0, 0.5 * map.getResolution());
+  const double sample_spacing = std::min(5.0, 0.5 * map.getResolution());
   const int sample_count = std::max(36, static_cast<int>(std::ceil(2.0 * M_PI * radius / sample_spacing)));
   double highest_safe_altitude = -std::numeric_limits<double>::infinity();
   for (int sample = 0; sample < sample_count; ++sample) {
     const double angle = 2.0 * M_PI * sample / sample_count;
     const Eigen::Vector2d point = goal_center + radius * Eigen::Vector2d(std::cos(angle), std::sin(angle));
-    if (!map.isInside(point)) {
-      *failure_reason = "controller loiter circle extends beyond DEM coverage";
-      return false;
-    }
-    const double safe_altitude = map.atPosition("distance_surface", point);
-    if (!std::isfinite(safe_altitude)) {
-      *failure_reason = "controller loiter circle crosses a DEM cell without valid terrain clearance";
+    double safe_altitude;
+    if (!terrain_map_->getLayerAltitude("distance_surface", point, &safe_altitude)) {
+      *failure_reason = "controller loiter circle crosses invalid terrain or disallowed outside-DEM space";
       return false;
     }
     highest_safe_altitude = std::max(highest_safe_altitude, safe_altitude);
@@ -1305,15 +1352,19 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
 
   const grid_map::GridMap &map = terrain_map_->getGridMap();
   const Eigen::Vector2d start_xy = start_position.head<2>();
-  if (!start_position.allFinite() || !start_velocity.allFinite() || !map.isInside(start_xy)) {
-    *failure_reason = "aircraft position or velocity is invalid, or aircraft is outside DEM coverage";
+  if (!start_position.allFinite() || !start_velocity.allFinite()) {
+    *failure_reason = "aircraft position or velocity is invalid";
     return false;
   }
 
-  const double ground_elevation = map.atPosition("elevation", start_xy);
-  if (!std::isfinite(ground_elevation) ||
+  double ground_elevation;
+  if (!terrain_map_->getLayerAltitude("elevation", start_xy, &ground_elevation) ||
       start_position.z() < ground_elevation + startup_climb_minimum_clearance_) {
     *failure_reason = "aircraft is below the configured minimum clearance for starting a climb";
+    return false;
+  }
+  if (start_position.z() > global_altitude_ceiling_) {
+    *failure_reason = "aircraft altitude exceeds the configured planning altitude ceiling";
     return false;
   }
 
@@ -1324,7 +1375,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
   }
 
   double local_safe_altitude = 0.0;
-  if (!getMinimumSafeAltitude(map, start_xy, &local_safe_altitude)) {
+  if (!terrain_map_->getLayerAltitude("minimum_safe_altitude", start_xy, &local_safe_altitude)) {
     *failure_reason = "cannot read the terrain-clearance layer at the aircraft position";
     return false;
   }
@@ -1335,7 +1386,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
   }
 
   if (start_position.z() >= *target_altitude) return true;
-  if (cruise_speed_ <= 0.0 || minimum_turn_radius_ <= 0.0 || max_climb_rate_control_ <= 0.0 ||
+  if (cruise_speed_ <= 0.0 || turn_radius_ <= 0.0 || max_climb_rate_control_ <= 0.0 ||
       maximum_climb_angle_ <= 0.0) {
     *failure_reason = "startup climb speed, radius, or climb limit is invalid";
     return false;
@@ -1349,7 +1400,9 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
   const double flightpath_angle = std::asin(vertical_speed / cruise_speed_);
   const double horizontal_speed = std::sqrt(cruise_speed_ * cruise_speed_ - vertical_speed * vertical_speed);
   const double initial_yaw = std::atan2(start_velocity.y(), start_velocity.x());
-  const double sample_dt = 0.2;
+  const double sample_spacing = std::min(5.0, 0.5 * map.getResolution());
+  const double sample_dt = std::min(0.2, sample_spacing / cruise_speed_);
+  const int ring_samples = std::max(72, static_cast<int>(std::ceil(2.0 * M_PI * turn_radius_ / sample_spacing)));
   const double max_segment_angle = M_PI_2;
 
   bool found_valid_direction = false;
@@ -1359,7 +1412,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
   double best_goal_distance = std::numeric_limits<double>::infinity();
 
   for (const double turn_sign : {1.0, -1.0}) {
-    const double omega = turn_sign * horizontal_speed / minimum_turn_radius_;
+    const double omega = turn_sign * horizontal_speed / turn_radius_;
     double direction_target_altitude = local_safe_altitude + 1.0;
     Path direction_path;
     bool direction_is_valid = true;
@@ -1370,9 +1423,10 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
       const double y = start_position.y() - horizontal_speed / omega * (std::cos(yaw) - std::cos(initial_yaw));
       const double z = start_position.z() + vertical_speed * time;
       const Eigen::Vector2d xy(x, y);
-      if (!map.isInside(xy) || !std::isfinite(z) || z > global_altitude_ceiling_) return false;
-      const double elevation = map.atPosition("elevation", xy);
-      if (!std::isfinite(elevation) || z < elevation + startup_climb_minimum_clearance_) return false;
+      if (!std::isfinite(z) || z > global_altitude_ceiling_) return false;
+      double elevation;
+      if (!terrain_map_->getLayerAltitude("elevation", xy, &elevation) ||
+          z < elevation + startup_climb_minimum_clearance_) return false;
 
       state->position = Eigen::Vector3d(x, y, z);
       state->velocity = Eigen::Vector3d(horizontal_speed * std::cos(yaw), horizontal_speed * std::sin(yaw),
@@ -1383,15 +1437,15 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
 
     // The startup circle can extend beyond the point directly below the aircraft. Check its full
     // horizontal track against the DEM-derived clearance surface before choosing its altitude.
-    for (int sample = 0; sample <= 72 && direction_is_valid; ++sample) {
-      const double time = (2.0 * M_PI * sample / 72.0) / std::abs(omega);
+    for (int sample = 0; sample <= ring_samples && direction_is_valid; ++sample) {
+      const double time = (2.0 * M_PI * sample / ring_samples) / std::abs(omega);
       const double yaw = initial_yaw + omega * time;
       const Eigen::Vector2d xy(start_position.x() + horizontal_speed / omega *
                                    (std::sin(yaw) - std::sin(initial_yaw)),
                                start_position.y() - horizontal_speed / omega *
                                    (std::cos(yaw) - std::cos(initial_yaw)));
       double ring_safe_altitude = 0.0;
-      if (!getMinimumSafeAltitude(map, xy, &ring_safe_altitude)) {
+      if (!terrain_map_->getLayerAltitude("minimum_safe_altitude", xy, &ring_safe_altitude)) {
         direction_is_valid = false;
         break;
       }
@@ -1408,7 +1462,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
       const double segment_end_time = direction_climb_time * (segment_index + 1) / direction_segment_count;
       const int steps = std::max(1, static_cast<int>(std::ceil((segment_end_time - segment_start_time) / sample_dt)));
       PathSegment segment;
-      segment.curvature = turn_sign / minimum_turn_radius_;
+      segment.curvature = turn_sign / turn_radius_;
       segment.flightpath_angle = flightpath_angle;
       segment.dt = (segment_end_time - segment_start_time) / steps;
       segment.is_periodic = false;
@@ -1439,7 +1493,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
   }
 
   if (!found_valid_direction) {
-    *failure_reason = "no terrain-safe climb circle fits inside the DEM and map altitude ceiling";
+    *failure_reason = "no climb circle satisfies terrain clearance and the planning altitude ceiling";
     return false;
   }
 
@@ -1451,6 +1505,7 @@ bool TerrainPlanner::buildStartupClimbPath(const Eigen::Vector3d &start_position
 
 void TerrainPlanner::goalCallback(const geometry_msgs::PointStamped::ConstPtr &msg) {
   const std::lock_guard<std::mutex> lock(goal_mutex_);
+  plan_after_radius_update_ = false;
   // A rejected new message must not leave an older target armed for planning.
   goal_received_ = false;
   const Eigen::Vector3d requested_goal(msg->point.x, msg->point.y, msg->point.z);
@@ -1460,7 +1515,10 @@ void TerrainPlanner::goalCallback(const geometry_msgs::PointStamped::ConstPtr &m
     ROS_WARN("[TerrainPlanner] Goal rejected: terrain map is not loaded yet");
     return;
   }
-  refreshControllerLoiterSettings();
+  if (!refreshControllerLoiterSettings()) {
+    ROS_WARN("[TerrainPlanner] Goal rejected: waiting for valid controller loiter settings");
+    return;
+  }
 
   std::string input_frame = msg->header.frame_id.empty() ? planning_input_frame_ : msg->header.frame_id;
   while (!input_frame.empty() && input_frame.front() == '/') input_frame.erase(0, 1);
@@ -1481,31 +1539,31 @@ void TerrainPlanner::goalCallback(const geometry_msgs::PointStamped::ConstPtr &m
     return;
   }
   const Eigen::Vector2d candidate_goal_xy(candidate_goal.x(), candidate_goal.y());
-  if (!terrain_map_->getGridMap().isInside(candidate_goal_xy)) {
+  if (!allow_outside_dem_ && !terrain_map_->getGridMap().isInside(candidate_goal_xy)) {
     const auto &length = terrain_map_->getGridMap().getLength();
     ROS_WARN("[TerrainPlanner] Goal rejected: transformed %s point=[%.2f, %.2f, %.2f] m is outside DEM coverage "
              "x=[%.2f, %.2f), y=[%.2f, %.2f) m",
              terrain_frame_.c_str(), candidate_goal.x(), candidate_goal.y(), candidate_goal.z(),
              -0.5 * length.x(), 0.5 * length.x(), -0.5 * length.y(), 0.5 * length.y());
-    publishGoal(candidate_goal_pub_, candidate_goal, goal_loiter_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
+    publishGoal(candidate_goal_pub_, candidate_goal, turn_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
     return;
   }
 
   double minimum_safe_goal_altitude = 0.0;
   std::string goal_altitude_failure_reason;
-  if (!getGoalLoiterAltitude(candidate_goal.head<2>(), goal_loiter_radius_, &minimum_safe_goal_altitude,
+  if (!getGoalLoiterAltitude(candidate_goal.head<2>(), turn_radius_, &minimum_safe_goal_altitude,
                              &goal_altitude_failure_reason)) {
     ROS_WARN("[TerrainPlanner] Goal rejected: %s (goal loiter radius %.1f m)",
-             goal_altitude_failure_reason.c_str(), goal_loiter_radius_);
-    publishGoal(candidate_goal_pub_, candidate_goal, goal_loiter_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
+             goal_altitude_failure_reason.c_str(), turn_radius_);
+    publishGoal(candidate_goal_pub_, candidate_goal, turn_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
     return;
   }
   Eigen::Vector3d new_goal = candidate_goal;
-  new_goal.z() = minimum_safe_goal_altitude + 1.0;
+  new_goal.z() = minimum_safe_goal_altitude;
   if (new_goal.z() > global_altitude_ceiling_) {
     ROS_WARN("[TerrainPlanner] Goal rejected: required altitude %.2f m exceeds map ceiling %.2f m",
              new_goal.z(), global_altitude_ceiling_);
-    publishGoal(candidate_goal_pub_, new_goal, goal_loiter_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
+    publishGoal(candidate_goal_pub_, new_goal, turn_radius_, Eigen::Vector3d(1.0, 0.0, 0.0), "goal");
     return;
   }
 
@@ -1514,12 +1572,13 @@ void TerrainPlanner::goalCallback(const geometry_msgs::PointStamped::ConstPtr &m
   ROS_INFO("[TerrainPlanner] Goal ACCEPTED: input frame='%s', input=[%.2f, %.2f, %.2f] m -> "
            "%s=[%.2f, %.2f, %.2f] m (controller loiter radius %.1f m; input z is ignored)",
            input_frame.c_str(), requested_goal.x(), requested_goal.y(), requested_goal.z(), terrain_frame_.c_str(),
-           goal_pos_.x(), goal_pos_.y(), goal_pos_.z(), goal_loiter_radius_);
-  publishGoal(candidate_goal_pub_, goal_pos_, goal_loiter_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "goal");
+           goal_pos_.x(), goal_pos_.y(), goal_pos_.z(), turn_radius_);
+  publishGoal(candidate_goal_pub_, goal_pos_, turn_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "goal");
 }
 
 void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
   const std::lock_guard<std::mutex> lock(goal_mutex_);
+  plan_after_radius_update_ = false;
   if (!map_initialized_) {
     ROS_WARN("[TerrainPlanner] Cannot plan: terrain map is not loaded yet");
     return;
@@ -1533,9 +1592,17 @@ void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
              nh_.getNamespace().c_str());
     return;
   }
+  if (!std::isfinite(terrain_safety_radius_) || std::abs(terrain_safety_radius_ - turn_radius_) > 1e-3) {
+    updateTurnSafetyLayer();
+    // Rebuilding a large DEM can take seconds and blocks estimator callbacks.
+    // Resume this request automatically from a fresh pose after the rebuild.
+    plan_after_radius_update_ = true;
+    ROS_INFO("[TerrainPlanner] Controller radius updated; planning will resume on the next valid estimator pose");
+    return;
+  }
   double minimum_safe_goal_altitude = 0.0;
   std::string goal_altitude_failure_reason;
-  if (!getGoalLoiterAltitude(goal_pos_.head<2>(), goal_loiter_radius_, &minimum_safe_goal_altitude,
+  if (!getGoalLoiterAltitude(goal_pos_.head<2>(), turn_radius_, &minimum_safe_goal_altitude,
                              &goal_altitude_failure_reason) ||
       minimum_safe_goal_altitude > global_altitude_ceiling_) {
     ROS_WARN("[TerrainPlanner] Cannot plan: controller loiter circle is not terrain-safe: %s",
@@ -1544,7 +1611,7 @@ void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
     return;
   }
   goal_pos_.z() = minimum_safe_goal_altitude;
-  publishGoal(candidate_goal_pub_, goal_pos_, goal_loiter_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "goal");
+  publishGoal(candidate_goal_pub_, goal_pos_, turn_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "goal");
   const double estimator_position_age =
       (ros::Time::now() - last_estimator_position_time_).toSec();
   if (!estimator_state_valid_ || !vehicle_position_received_ || estimator_position_age > estimator_pose_timeout_) {
@@ -1552,7 +1619,7 @@ void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
     return;
   }
   const Eigen::Vector2d vehicle_position_xy(vehicle_position_.x(), vehicle_position_.y());
-  if (!terrain_map_->getGridMap().isInside(vehicle_position_xy)) {
+  if (!allow_outside_dem_ && !terrain_map_->getGridMap().isInside(vehicle_position_xy)) {
     ROS_WARN("[TerrainPlanner] Cannot plan: aircraft is outside the loaded terrain map");
     return;
   }
@@ -1566,21 +1633,39 @@ void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
                              &startup_climb, &route_start_position, &route_start_velocity,
                              &climb_failure_reason)) {
     ROS_WARN("[TerrainPlanner] Cannot plan from current aircraft state: %s", climb_failure_reason.c_str());
-    publishGoal(candidate_start_pub_, vehicle_position_, start_loiter_radius_, Eigen::Vector3d(1.0, 0.0, 0.0),
+    publishGoal(candidate_start_pub_, vehicle_position_, turn_radius_, Eigen::Vector3d(1.0, 0.0, 0.0),
                 "start");
     return;
   }
 
+  // Include the actual aircraft, every startup-climb point, and the whole terminal orbit.
+  std::vector<Eigen::Vector3d> bounds_positions{vehicle_position_, route_start_position};
+  for (const auto& segment : startup_climb.segments) {
+    for (const auto& state : segment.states) bounds_positions.push_back(state.position);
+  }
+  const double margin = std::max(planning_bounds_margin_, 2.0 * turn_radius_);
+  bounds_positions.push_back(goal_pos_ + Eigen::Vector3d(turn_radius_, turn_radius_, 0.0));
+  bounds_positions.push_back(goal_pos_ - Eigen::Vector3d(turn_radius_, turn_radius_, 0.0));
+  global_planner_->setBoundsForMission(bounds_positions, margin);
+  if (allow_outside_dem_ && (!terrain_map_->getGridMap().isInside(vehicle_position_xy) ||
+      !terrain_map_->getGridMap().isInside(goal_pos_.head<2>()))) {
+    ROS_WARN("[TerrainPlanner] Mission uses outside-DEM space with assumed ground %.2f m; "
+             "actual terrain clearance there is unverified", outside_dem_elevation_);
+  }
+
   start_pos_ = vehicle_position_;
   home_position_ = vehicle_position_;
-  home_position_radius_ = start_loiter_radius_;
   candidate_primitive_.segments.clear();
   startup_climb_path_ = startup_climb;
   candidate_starts_at_current_state_ = true;
   planned_path_published_ = false;
   problem_updated_ = true;
   plan_time_ = ros::Time::now();
-  global_planner_->setupProblem(route_start_position, route_start_velocity, goal_pos_, goal_loiter_radius_,
+  // Apply constraints only when replacing the problem, never halfway through an RRT search.
+  dubins_state_space_->setMinTurningRadius(turn_radius_);
+  ROS_INFO("[TerrainPlanner] Main-route constraints: turn radius %.1f m, maximum climb angle %.4f rad",
+           dubins_state_space_->getMinTurningRadius(), dubins_state_space_->getMaxClimbingAngle());
+  global_planner_->setupProblem(route_start_position, route_start_velocity, goal_pos_, turn_radius_,
                                 goal_loiter_direction_);
   planner_mode_ = PLANNER_MODE::GLOBAL;
   if (startup_climb_path_.segments.empty()) {
@@ -1593,7 +1678,7 @@ void TerrainPlanner::planCallback(const std_msgs::Empty::ConstPtr &) {
              route_start_position.x(), route_start_position.y(), route_start_position.z(), goal_pos_.x(),
              goal_pos_.y(), goal_pos_.z(), planner_time_budget_);
   }
-  publishGoal(candidate_start_pub_, vehicle_position_, minimum_turn_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "start");
+  publishGoal(candidate_start_pub_, vehicle_position_, turn_radius_, Eigen::Vector3d(0.0, 1.0, 0.0), "start");
 }
 
 void TerrainPlanner::executePathCallback(const std_msgs::Empty::ConstPtr &) {

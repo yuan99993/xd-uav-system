@@ -63,42 +63,17 @@ void TerrainMap::addLayerSafety(const std::string &layer, const std::string &lay
 }
 
 bool TerrainMap::isInCollision(const std::string &layer, const Eigen::Vector3d &position, const bool is_above) {
-  const Eigen::Vector2d position_2d(position(0), position(1));
-  if (grid_map_.isInside(position_2d)) {
-    const double elevation = grid_map_.atPosition(layer, position_2d);
-    if (is_above) {
-      if (elevation > position(2)) {
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      if (elevation < position(2)) {
-        return true;
-      } else {
-        return false;
-      }
-    }
-  } else {
-    return true;  // Do not allow vehicle to go outside the map
-  }
+  double elevation;
+  if (!position.allFinite() || !getLayerAltitude(layer, position.head<2>(), &elevation)) return true;
+  return is_above ? elevation > position.z() : elevation < position.z();
 }
 
 double TerrainMap::getCollisionDepth(const std::string &layer, const Eigen::Vector3d &position, bool is_above) {
-  double collision_depth{0.0};
-  Eigen::Vector2d position_2d(position(0), position(1));
-  if (!grid_map_.isInside(position_2d)) return true;  // Do not allow vehicle to go outside the map
-  double elevation = grid_map_.atPosition(layer, position_2d);
-  if (is_above) {
-    if (elevation > position(2)) {
-      collision_depth = elevation - position(2);
-    }
-  } else {
-    if (elevation < position(2)) {
-      collision_depth = position(2) - elevation;
-    }
+  double elevation;
+  if (!position.allFinite() || !getLayerAltitude(layer, position.head<2>(), &elevation)) {
+    return std::numeric_limits<double>::infinity();
   }
-  return collision_depth;
+  return std::max(0.0, is_above ? elevation - position.z() : position.z() - elevation);
 }
 
 void TerrainMap::AddLayerNormals(const std::string reference_layer) {

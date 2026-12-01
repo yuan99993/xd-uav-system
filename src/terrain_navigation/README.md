@@ -1,8 +1,8 @@
 # Terrain navigation planner in xd-uav-system
 
 This directory contains the ROS 1 terrain planner integrated into the
-`xd-uav-system` catkin workspace. The original checkout at
-`/home/dell/terrain-navigation` remains intact.
+`xd-uav-system` catkin workspace. Existing simulation launches also use the
+Gazebo world/resources under `/home/dell/terrain-navigation`.
 
 ## Contents
 
@@ -22,6 +22,32 @@ To change the ROS behavior and global path output, start with
 The search algorithm is under `terrain_planner/src/`; terrain sampling is
 under `terrain_navigation/src/`.
 
+## Gazebo terrain assets
+
+`scripts/build_gazebo_terrain.py` generates a textured triangle mesh whose
+visual and collision surfaces stop at the original DEM's rectangular pixel
+edges. There is no square padding, copied border terrain, skirt, or outside
+ground plane. The current Davos footprint is 5590 x 4950 m. The GPS launch
+position and terrain height beneath it remain aligned to local zero.
+
+```bash
+/usr/bin/python3 scripts/build_gazebo_terrain.py
+/usr/bin/python3 scripts/test_build_gazebo_terrain.py -v
+```
+
+The world uses `resources/gazebo_terrain/davosdorf_terrain.dae` for both display
+and collision, with the original rectangular `davosdorf_orthophoto.png` as its
+texture. `davosdorf_heightmap.png` is a 16-bit inspection image; mesh elevations
+come directly from the DEM without PNG height quantization. `--image-size`
+controls mesh grid density; its default preserves the current DEM resolution.
+The visual inherits the mesh's satellite texture material. Adding a color-only
+SDF material to this visual overrides that texture in Gazebo Classic.
+
+When a launch uses `/home/dell/terrain-navigation/resources/davosdorf_terrain.world`,
+regenerate assets with that checkout's copy of the script as well. Each generated
+world references assets in its own output directory. Relaunch Gazebo to load
+changed terrain assets.
+
 ## Build
 
 Use your source-built MAVROS overlay, then build from the main workspace:
@@ -37,6 +63,15 @@ source devel/setup.bash
 Other ROS packages and system libraries declared in the package manifests
 must be available, including OMPL, GDAL, GeographicLib, and PCL. MAVROS comes
 from the existing source-built workspace overlay.
+
+The DEM coverage regression tests can be built and run from the workspace after
+sourcing its `devel/setup.bash`:
+
+```bash
+cmake --build build --target terrain_planner-test -j2
+./devel/lib/terrain_planner/terrain_planner-test
+rostest terrain_navigation_ros controller_constraints.test
+```
 
 ## Planner-only launch
 
@@ -95,29 +130,71 @@ can be selected with the launch argument `planner_config:=/path/to/planner.yaml`
 
 The goal's z value is ignored. At the goal, the planner chooses an altitude
 above the DEM-derived minimum-clearance surface (`minimum_terrain_clearance`,
-50 m by default). The global altitude ceiling is the highest valid elevation
-in the loaded DEM plus `map_altitude_margin` (120 m by default). This keeps
-the usable altitude range tied to each map instead of creating a separate
-clearance band at every point.
+50 m by default). Outside the DEM, it uses the assumed ground height described
+below. The global altitude ceiling is the highest valid elevation in the loaded
+DEM (or the assumed outside ground, if higher and outside flight is enabled)
+plus `map_altitude_margin` (120 m by default).
 
-The terminal orbit radius and direction are read from the running controller's
+### DEM coverage and mission search area
+
+`allow_outside_dem: true` in `planner.yaml` allows the aircraft, route, startup
+climb, and terminal orbit to extend beyond the loaded DEM. Each planning request
+rebuilds its horizontal search bounds around the DEM, current aircraft position,
+startup climb, and complete goal orbit, then adds `planning_bounds_margin`
+(300 m by default, automatically at least twice the controller loiter radius). The
+existing DEM and geographic coordinate conversions are still used; runtime DEM
+replacement and arbitrary map projections are not implemented by this change.
+
+Inside DEM coverage, terrain checks continue to use its actual elevation and
+clearance layers. Invalid cells inside coverage remain invalid. Outside coverage,
+the planner assumes flat ground at `outside_dem_elevation`, expressed in the
+**same vertical datum as DEM elevations**, not world/odom-relative z. If this
+optional parameter is omitted, the lowest finite DEM elevation is used. The
+normal route keeps `minimum_terrain_clearance` above that assumed ground; the
+startup climb uses `startup_climb_minimum_clearance` while gaining altitude.
+This assumption does not verify actual terrain outside the supplied DEM. For
+real terrain, supply elevation coverage along the approach corridor as well.
+
+For example, to use a known outside ground height, add the following to your
+planner YAML (replace 1500 with the correct DEM-datum height):
+
+```yaml
+allow_outside_dem: true
+outside_dem_elevation: 1500.0
+planning_bounds_margin: 300.0
+```
+
+Set `allow_outside_dem: false` to restore rejection at the DEM boundary. Restart
+the planner after changing these settings. Altitude search bounds still apply,
+including when `check_max_altitude` is false; increase `map_altitude_margin` if
+the required flight altitude exceeds the configured search ceiling.
+
+The radius for all route turns, the startup climb, and the terminal orbit is read from the controller's
 `/uav1/controller/fixedwing/modes/loiter/radius` and
-`/uav1/controller/fixedwing/modes/loiter/direction` parameters (with the UAV
-namespace substituted). The goal orbit must fit inside the DEM, and its
-terrain-clearance altitude is computed along that orbit. `minimum_turn_radius`
-in `planner.yaml` remains the minimum curvature radius for route turns and the
-startup climbing turn; it is not a duplicate setting for the controller's
-post-path waiting orbit.
+the goal orbit direction from `/uav1/controller/fixedwing/modes/loiter/direction`
+(with the UAV namespace substituted). The planner has no independent
+`minimum_turn_radius` parameter. It waits for a valid controller radius before
+loading terrain or accepting requests. Radius changes apply to the next planning
+request and rebuild the radius-dependent minimum-safe-altitude layer; they do not
+alter an RRT problem halfway through its search.
+After a rebuild the pending request resumes automatically from the next valid
+estimator pose, so terrain processing does not leave it using a stale start.
+The goal's terrain-clearance altitude is computed along the
+whole orbit, using actual DEM data inside coverage and the outside assumption
+where enabled.
 
 The route starts at the estimator's current position and velocity. If the
 aircraft is below the safe altitude needed to enter the route, the planner
 first creates a gradual fixed-wing climbing turn and validates it against the
-DEM. The transition uses `cruise_speed`, `maximum_climb_rate`, and
+DEM and configured outside assumption. The transition uses `cruise_speed`, `maximum_climb_rate`, and
 `maximum_climb_angle`. `startup_climb_minimum_clearance` (10 m by default)
 checks the transition against the terrain directly below it; the main route
 still uses the configured 50 m terrain-clearance surface. If the aircraft is
 already below this startup clearance, the planner rejects the request rather
 than claiming a safe climb.
+`maximum_climb_angle` is in radians and also sets the main Dubins route's maximum
+climb/descent angle (0.25 rad in the default YAML). The startup climb additionally
+limits vertical speed to `maximum_climb_rate`.
 
 After a route is available, publish `std_msgs/Empty` to
 `/uav1/terrain_planner/execute_path` to activate the planner's internal route

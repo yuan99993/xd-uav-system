@@ -11,14 +11,21 @@ global_origin_topic: mavros/global_position/gp_origin
 global_origin_request_service: mavros/cmd/command
 
 # Planner tuning.
-# Minimum radius for route turns and the startup climb. The goal orbit radius
-# and direction are read from the running controller's fixedwing loiter params.
-minimum_turn_radius: 80.0
+# Route turns, startup climb, and goal orbit all use the controller's
+# fixedwing/modes/loiter/radius. Goal direction also comes from that controller.
 minimum_terrain_clearance: 50.0
 map_altitude_margin: 120.0
+# DEM coverage is independent of the mission search area.
+allow_outside_dem: true
+# Assumed flat ground OUTSIDE the DEM, in the DEM's vertical datum (meters).
+# If omitted, use the lowest finite elevation in the loaded DEM.
+# outside_dem_elevation: 1500.0
+# Extra horizontal search space; automatically at least twice the controller radius.
+planning_bounds_margin: 300.0
 startup_climb_minimum_clearance: 10.0
 cruise_speed: 20.0
 maximum_climb_rate: 8.0
+# Radians; applies to both startup climb and the main Dubins route.
 maximum_climb_angle: 0.25
 planner_time_budget: 40.0
 check_max_altitude: false

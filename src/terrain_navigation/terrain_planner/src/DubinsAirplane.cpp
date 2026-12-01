@@ -83,7 +83,12 @@ void DubinsAirplaneStateSpace::StateType::setY(double y) { as<ob::RealVectorStat
 
 void DubinsAirplaneStateSpace::StateType::setZ(double z) { as<ob::RealVectorStateSpace::StateType>(0)->values[2] = z; }
 
-void DubinsAirplaneStateSpace::StateType::setYaw(double yaw) { as<ob::SO2StateSpace::StateType>(1)->value = yaw; }
+void DubinsAirplaneStateSpace::StateType::setYaw(double yaw) {
+  // atan2 can return +pi for a westbound aircraft; OMPL's SO2 bounds exclude +pi.
+  double normalized_yaw = std::remainder(yaw, 2.0 * M_PI);
+  if (normalized_yaw >= M_PI) normalized_yaw -= 2.0 * M_PI;
+  as<ob::SO2StateSpace::StateType>(1)->value = normalized_yaw;
+}
 
 void DubinsAirplaneStateSpace::StateType::setXYZ(double x, double y, double z) {
   setX(x);

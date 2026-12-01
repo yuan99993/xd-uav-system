@@ -71,9 +71,10 @@ class OmplSetup : public geometric::SimpleSetup {
     si_->setStateValidityCheckingResolution(resolution);
   }
 
-  void setTerrainCollisionChecking(const grid_map::GridMap& map, bool check_max_altitude) {
+  void setTerrainCollisionChecking(const grid_map::GridMap& map, bool check_max_altitude,
+                                   const TerrainQueryPolicy& policy = TerrainQueryPolicy()) {
     std::shared_ptr<TerrainValidityChecker> validity_checker(
-        new TerrainValidityChecker(getSpaceInformation(), map, check_max_altitude));
+        new TerrainValidityChecker(getSpaceInformation(), map, check_max_altitude, policy));
 
     setStateValidityChecker(base::StateValidityCheckerPtr(validity_checker));
   }

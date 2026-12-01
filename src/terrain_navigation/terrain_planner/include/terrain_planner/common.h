@@ -36,6 +36,7 @@
 #define COMMON_H
 
 #include "terrain_navigation/path.h"
+#include "terrain_navigation/terrain_query.h"
 
 #include <Eigen/Dense>
 #include <cmath>
@@ -818,22 +819,15 @@ Eigen::Vector4d quatMultiplication(const Eigen::Vector4d &q, const Eigen::Vector
   return quat;
 }
 
-bool getMinimumSafeAltitude(const grid_map::GridMap &map, const Eigen::Vector2d &position, double *altitude) {
-  if (altitude == nullptr || !position.allFinite() || !map.isInside(position) ||
-      !map.exists("minimum_safe_altitude")) {
-    return false;
-  }
-
-  const double minimum_safe_altitude = map.atPosition("minimum_safe_altitude", position);
-  if (!std::isfinite(minimum_safe_altitude)) return false;
-  *altitude = minimum_safe_altitude;
-  return true;
+bool getMinimumSafeAltitude(const grid_map::GridMap &map, const Eigen::Vector2d &position, double *altitude,
+                            const TerrainQueryPolicy& policy = TerrainQueryPolicy()) {
+  return queryTerrainAltitude(map, policy, "minimum_safe_altitude", position, altitude);
 }
 
 bool validatePosition(const grid_map::GridMap &map, const Eigen::Vector3d position,
-                      Eigen::Vector3d &valid_position) {
+                      Eigen::Vector3d &valid_position, const TerrainQueryPolicy& policy = TerrainQueryPolicy()) {
   double minimum_safe_altitude = 0.0;
-  if (!position.allFinite() || !getMinimumSafeAltitude(map, position.head(2), &minimum_safe_altitude)) {
+  if (!position.allFinite() || !getMinimumSafeAltitude(map, position.head(2), &minimum_safe_altitude, policy)) {
     return false;
   }
 

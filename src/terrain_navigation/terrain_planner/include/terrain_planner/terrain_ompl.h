@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "terrain_planner/DubinsAirplane.hpp"
+#include "terrain_navigation/terrain_query.h"
 
 #include <grid_map_core/GridMap.hpp>
 
@@ -15,8 +16,9 @@ namespace ompl {
 class TerrainValidityChecker : public base::StateValidityChecker {
  public:
   TerrainValidityChecker(const base::SpaceInformationPtr& space_info, const grid_map::GridMap& map,
-                         bool check_max_altitude)
-      : base::StateValidityChecker(space_info), map_(map), check_collision_max_altitude_(check_max_altitude) {}
+                         bool check_max_altitude, const TerrainQueryPolicy& policy = TerrainQueryPolicy())
+      : base::StateValidityChecker(space_info), map_(map), check_collision_max_altitude_(check_max_altitude),
+        query_policy_(policy) {}
 
   /**
    * @brief State validity check
@@ -50,32 +52,31 @@ class TerrainValidityChecker : public base::StateValidityChecker {
  protected:
   const grid_map::GridMap& map_;
   bool check_collision_max_altitude_{true};
+  TerrainQueryPolicy query_policy_;
 };
 
 class TerrainStateSampler : public base::StateSampler {
  public:
-  TerrainStateSampler(const ompl::base::StateSpace* si, const grid_map::GridMap& map)
-      : StateSampler(si), map_(map) {
+  TerrainStateSampler(const ompl::base::StateSpace* si, const grid_map::GridMap& map,
+                      const TerrainQueryPolicy& policy = TerrainQueryPolicy())
+      : StateSampler(si), map_(map), query_policy_(policy) {
     // name_ = "my sampler";
   }
 
   void sampleUniform(ompl::base::State* state) override {
     /// TODO: We don't need to querry this everytime we sample
 
-    const Eigen::Vector2d map_pos = map_.getPosition();
-    const double map_width_x = map_.getLength().x();
-    const double map_width_y = map_.getLength().y();
-
-    double x = rng_.uniformReal(map_pos(0) - 0.5 * map_width_x, map_pos(0) + 0.5 * map_width_x);
-    double y = rng_.uniformReal(map_pos(1) - 0.5 * map_width_y, map_pos(1) + 0.5 * map_width_y);
+    const auto& bounds = space_->as<fw_planning::spaces::DubinsAirplaneStateSpace>()->getBounds();
+    double x = rng_.uniformReal(bounds.low[0], bounds.high[0]);
+    double y = rng_.uniformReal(bounds.low[1], bounds.high[1]);
     double yaw = rng_.uniformReal(-M_PI, M_PI);
 
     double lower_altitude = std::numeric_limits<double>::quiet_NaN();
     double upper_altitude = std::numeric_limits<double>::quiet_NaN();
-    if (map_.isInside(Eigen::Vector2d(x, y))) {
-      lower_altitude = map_.atPosition("distance_surface", Eigen::Vector2d(x, y));
-      upper_altitude = map_.atPosition("global_altitude_ceiling", Eigen::Vector2d(x, y));
-    }
+    queryTerrainAltitude(map_, query_policy_, "distance_surface", Eigen::Vector2d(x, y), &lower_altitude);
+    queryTerrainAltitude(map_, query_policy_, "global_altitude_ceiling", Eigen::Vector2d(x, y), &upper_altitude);
+    lower_altitude = std::max(lower_altitude, bounds.low[2]);
+    upper_altitude = std::min(upper_altitude, bounds.high[2]);
     const double z = (std::isfinite(lower_altitude) && std::isfinite(upper_altitude) && lower_altitude < upper_altitude)
                          ? rng_.uniformReal(lower_altitude, upper_altitude)
                          : 0.0;
@@ -100,6 +101,7 @@ class TerrainStateSampler : public base::StateSampler {
  protected:
   ompl::RNG rng_;
   const grid_map::GridMap& map_;
+  TerrainQueryPolicy query_policy_;
 };
 }  // namespace ompl
 
