@@ -1,0 +1,20 @@
+<launch>
+  <group ns="planner_constraints">
+    <node pkg="terrain_navigation_ros" type="terrain_planner_node" name="terrain_planner" output="screen">
+      <rosparam command="load" file="$(find terrain_navigation_ros)/config/planner.yaml" />
+      <param name="terrain_path" value="$(find terrain_navigation_ros)/../resources/davosdorf.tif" />
+      <param name="terrain_color_path" value="" />
+      <param name="uav_name" value="planner_constraints" />
+      <param name="world_frame" value="world" />
+      <param name="local_origin_frame" value="planner_constraints/local_origin" />
+      <param name="terrain_frame" value="planner_constraints/terrain_map" />
+      <param name="cruise_speed" value="25.0" />
+      <param name="maximum_climb_angle" value="0.08" />
+      <param name="planner_time_budget" value="6.0" />
+      <!-- An old user config must not override the controller radius. -->
+      <param name="minimum_turn_radius" value="333.0" />
+    </node>
+  </group>
+  <test pkg="terrain_navigation_ros" type="test_controller_constraints.py"
+        test-name="controller_constraints" name="controller_constraints_test" time-limit="150" />
+</launch>
